@@ -1,0 +1,77 @@
+#pragma once
+
+#include "aux_math.h"
+
+#include <string>
+#include <vector>
+
+// ─── Data structures ──────────────────────────────────────────────────────────
+
+struct TrackingSample {
+    long long timestamp_us;
+    long long sequence_number;
+    Mat4 T;   // absolute pose as 4×4 rigid-body matrix
+};
+
+struct VolumeTransform {
+    int       volume;          // 1-based
+    long long trigger_seq;     // sequence number from trigger file
+    long long nearest_seq;     // nearest tracking sequence used
+    long long nearest_ts_us;   // timestamp of that sample
+    long long target_ts_us;    // target timestamp (trigger_ts + timing_offset * TA)
+    double    time_s;
+    Mat4      T;               // final per-volume transform (identity = no motion)
+};
+
+// ─── MotionExtractor class ────────────────────────────────────────────────────
+
+// Controls the initial sign of the reconstructed quat_z for the FIRST sample.
+// All subsequent samples use auto-continuity (sign chosen to match the previous sample).
+//  +1  = first sample uses positive quat_z (raw CSV value)
+//  -1  = first sample uses negative quat_z
+//   0  = same as +1 (keep positive)
+static constexpr int QUAT_Z_SIGN = -1;
+
+class MotionExtractor {
+public:
+    bool loadTracking(const std::string& path);
+    bool loadTriggers(const std::string& path);
+    void applyMedianFilter(int window = 11);
+
+    // Extract per-volume transforms.
+    //   ta_s          : acquisition time in seconds (time the scanner acquires
+    //                   data within one TR).  Set to 0 to use sequence-number
+    //                   matching (legacy behaviour).
+    //   timing_offset : fractional position within TA at which to sample the
+    //                   tracker pose.
+    //                     0.0 = start of acquisition  (default / legacy)
+    //                     0.5 = middle of acquisition
+    //                     1.0 = end   of acquisition
+    void extractTransforms(double ta_s = 0.0, double timing_offset = 0.0);
+    bool saveTransforms(const std::string& path) const;
+
+    // Load mesh_to_tool_transform from a SUBJECT_registration.json.
+    // Returns false and prints an error if the file cannot be parsed.
+    // After a successful call, meshToTool() returns the loaded matrix and
+    // hasMeshToTool() returns true.
+    bool loadRegistration(const std::string& jsonPath);
+
+    bool       hasMeshToTool()  const { return hasMeshToTool_; }
+    const Mat4& meshToTool()    const { return meshToTool_; }
+
+    const std::vector<TrackingSample>&  samples()    const { return samples_; }
+    const std::vector<long long>&       triggers()   const { return triggers_; }
+    const std::vector<VolumeTransform>& transforms() const { return transforms_; }
+
+private:
+    std::vector<TrackingSample>  samples_;
+    std::vector<TrackingSample>  filtered_;
+    std::vector<long long>       triggers_;
+    std::vector<VolumeTransform> transforms_;
+
+    Mat4 meshToTool_;
+    bool hasMeshToTool_ = false;
+
+    // Re-orthogonalise rotation block via Gram-Schmidt (removes median-filter drift)
+    static void fixRotation(Mat4& m);
+};
