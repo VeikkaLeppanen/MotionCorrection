@@ -96,89 +96,53 @@ void MotionExtractor::fixRotation(Mat4& m)
     m[3][0] = m[3][1] = m[3][2] = 0.f;  m[3][3] = 1.f;
 }
 
-// ─── Registration JSON parser ─────────────────────────────────────────────────
-// Parses "mesh_to_tool_transform" from a SUBJECT_registration.json without
-// any external JSON library.  The array must be a 4×4 row-major list-of-lists
-// of numbers, exactly as written by the registration tool.
+// ─── fMRI-to-T1 transform loader ──────────────────────────────────────────────
+// Parses an MRtrix rigid .txt file: rows of 4 space-separated numbers,
+// comment lines (starting with '#') are ignored.
 
-bool MotionExtractor::loadRegistration(const std::string& jsonPath)
+bool MotionExtractor::loadFmriT1Transform(const std::string& path)
 {
-    std::cout << "[R] Loading registration: " << jsonPath << "\n";
+    std::cout << "[R] Loading fMRI-to-T1 transform: " << path << "\n";
 
-    std::ifstream f(jsonPath);
+    std::ifstream f(path);
     if (!f) {
-        std::cerr << "ERROR: Cannot open registration file: " << jsonPath << "\n";
+        std::cerr << "ERROR: Cannot open fMRI-T1 transform file: " << path << "\n";
         return false;
     }
 
-    // Read entire file
-    std::string src((std::istreambuf_iterator<char>(f)),
-                     std::istreambuf_iterator<char>());
-
-    // Find "mesh_to_tool_transform"
-    const std::string key = "\"mesh_to_tool_transform\"";
-    auto kpos = src.find(key);
-    if (kpos == std::string::npos) {
-        std::cerr << "ERROR: Key 'mesh_to_tool_transform' not found in " << jsonPath << "\n";
-        return false;
-    }
-
-    // Find the opening '[' of the outer array after the key
-    auto outer_open = src.find('[', kpos + key.size());
-    if (outer_open == std::string::npos) {
-        std::cerr << "ERROR: Could not find opening '[' for mesh_to_tool_transform.\n";
-        return false;
-    }
-
-    // Collect all numbers between outer_open and the matching outer ']'
-    // by scanning for numeric tokens (handles nested '[' and ']' fine)
     std::vector<double> vals;
-    int depth = 0;
-    for (std::size_t i = outer_open; i < src.size(); ++i) {
-        char c = src[i];
-        if (c == '[') { ++depth; continue; }
-        if (c == ']') {
-            --depth;
-            if (depth == 0) break;
-            continue;
-        }
-        // Try to parse a number starting here
-        if (std::isdigit(c) || c == '-' || c == '+') {
-            std::size_t end = i;
-            // Consume the full token (digits, '.', 'e', 'E', '+', '-')
-            while (end < src.size() &&
-                   (std::isdigit(src[end]) || src[end] == '.' ||
-                    src[end] == 'e' || src[end] == 'E' ||
-                    src[end] == '+' || src[end] == '-'))
-                ++end;
-            try {
-                vals.push_back(std::stod(src.substr(i, end - i)));
-            } catch (...) {}
-            i = end - 1;  // loop will ++i
-        }
+    std::string line;
+    while (std::getline(f, line)) {
+        // Skip comment lines
+        size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+
+        std::istringstream ss(line);
+        double v;
+        while (ss >> v) vals.push_back(v);
     }
 
     if (vals.size() != 16) {
-        std::cerr << "ERROR: Expected 16 values in mesh_to_tool_transform, got "
+        std::cerr << "ERROR: Expected 16 values in fMRI-T1 transform file, got "
                   << vals.size() << ".\n";
         return false;
     }
 
-    // Fill row-major into Mat4
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 4; ++c)
-            meshToTool_[r][c] = static_cast<float>(vals[r * 4 + c]);
+            fmriT1_[r][c] = static_cast<float>(vals[r * 4 + c]);
 
-    hasMeshToTool_ = true;
+    hasFmriT1_ = true;
 
-    std::cout << "   mesh_to_tool_transform loaded:\n";
+    std::cout << "   fMRI-to-T1 transform loaded:\n";
     for (int r = 0; r < 4; ++r) {
         std::cout << "     [";
         for (int c = 0; c < 4; ++c)
             std::cout << std::setw(12) << std::fixed << std::setprecision(6)
-                      << meshToTool_[r][c] << (c < 3 ? ", " : "");
+                      << fmriT1_[r][c] << (c < 3 ? ", " : "");
         std::cout << " ]\n";
     }
+    std::cout << "   Relative motion will be expressed in fMRI space.\n";
     return true;
 }
 
@@ -480,7 +444,30 @@ void MotionExtractor::extractTransforms(double ta_s, double timing_offset)
         // (This mathematically equals T0_inv * current_pose)
         Mat4 relative_motion = T0_inv * current_pose;
 
-        Mat4 mat = relative_motion;
+        // 2. Re-express in raw fMRI space via change-of-basis:
+        //    rel_fMRI = F * rel_T1 * F_inv
+        //    This shifts the origin into the fMRI coordinate center, 
+        //    canceling out the forehead lever-arm effect!
+        Mat4 mat;
+        if (hasFmriT1_) {
+            Mat4 F_inv = fmriT1_.inverted();
+            // FIX: Swapped the multiplication order
+            mat = fmriT1_ * relative_motion * F_inv; 
+            fixRotation(mat);
+        } else {
+            mat = relative_motion;
+        }
+
+        // 3. Apply registration correction to all volumes (including the reference).
+        //    This is a global coordinate-frame correction, not a per-volume motion
+        //    correction.  Applying it to all volumes — including vi==0 — ensures
+        //    every volume lands in the same corrected space.  Skipping vi==0 would
+        //    leave the reference in the uncorrected space while all other volumes
+        //    are shifted, causing the misalignment the user observed.
+        if (hasRegCorrection_) {
+            mat = regCorrection_ * mat;
+            fixRotation(mat);
+        }
 
         // ── Sanity check: print first 3 full matrices ──────────────────────
         if (vi < 3) {

@@ -50,14 +50,25 @@ public:
     void extractTransforms(double ta_s = 0.0, double timing_offset = 0.0);
     bool saveTransforms(const std::string& path) const;
 
-    // Load mesh_to_tool_transform from a SUBJECT_registration.json.
-    // Returns false and prints an error if the file cannot be parsed.
-    // After a successful call, meshToTool() returns the loaded matrix and
-    // hasMeshToTool() returns true.
-    bool loadRegistration(const std::string& jsonPath);
+    // Load an fMRI-to-T1 rigid transform from an MRtrix .txt file
+    // (space-separated 4×4 matrix, comment lines starting with '#' are ignored).
+    // When loaded, extractTransforms() will express relative motion in fMRI space
+    // by applying the change-of-basis:  rel_fMRI = F_inv * rel_T1 * F
+    bool loadFmriT1Transform(const std::string& path);
 
-    bool       hasMeshToTool()  const { return hasMeshToTool_; }
-    const Mat4& meshToTool()    const { return meshToTool_; }
+    // Set a 4×4 registration correction matrix to be pre-multiplied onto every
+    // volume transform (including the reference) during extractTransforms().
+    // This is a global coordinate-frame correction: applying it to all volumes
+    // preserves their relative motion while moving all of them into the corrected
+    // space.  T_correction = T_correct * T_incorrect^-1
+    void setRegistrationCorrection(const Mat4& m) { regCorrection_ = m; hasRegCorrection_ = true; }
+    void clearRegistrationCorrection()             { hasRegCorrection_ = false; }
+
+    bool       hasMeshToTool()    const { return hasMeshToTool_; }
+    const Mat4& meshToTool()      const { return meshToTool_; }
+
+    bool        hasFmriT1()       const { return hasFmriT1_; }
+    const Mat4& fmriT1Transform() const { return fmriT1_; }
 
     const std::vector<TrackingSample>&  samples()    const { return samples_; }
     const std::vector<long long>&       triggers()   const { return triggers_; }
@@ -71,6 +82,12 @@ private:
 
     Mat4 meshToTool_;
     bool hasMeshToTool_ = false;
+
+    Mat4 fmriT1_;           // fMRI-to-T1 rigid transform (from MRtrix .txt)
+    bool hasFmriT1_ = false;
+
+    Mat4 regCorrection_;    // registration correction matrix (pre-multiplied onto non-reference volumes)
+    bool hasRegCorrection_ = false;
 
     // Re-orthogonalise rotation block via Gram-Schmidt (removes median-filter drift)
     static void fixRotation(Mat4& m);
